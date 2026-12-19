@@ -14,4 +14,6 @@ For a local checkout, use `orca plugin validate . --json`, `orca plugin test . -
 
 ## Runtime behavior
 
-The worker calls `workspace.list` and `workspace.readContext`, then selects SSH workspaces whose `hostId` begins with `ssh:`. A refresh calls `terminal.create` with a fixed shell command made only of read-only system commands, reads output using `terminal.read`, and closes the terminal it opened. The panel receives results with `plugin.request` and shows connection status, errors, and empty-data states.
+The worker calls `workspace.list`, `workspace.readContext`, and `terminal.list`. Remote workspaces whose `hostId` begins with `ssh:` use a dedicated terminal. When the focused workspace is local, its context terminals are offered as candidates even when their titles do not mention SSH, with SSH-like titles ordered first and an explicit manual terminal selector. A refresh sends a fixed read-only command to the selected existing terminal or creates a dedicated one for a remote workspace, reads output with `terminal.read`, and closes only terminals it created. The panel receives results with `plugin.request` and shows connection status, candidate selection, errors, and empty-data states.
+
+The current manifest version is `0.2.1`.

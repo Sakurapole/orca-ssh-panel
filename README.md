@@ -22,4 +22,6 @@ orca plugin test . --json
 orca plugin check . --json
 ```
 
-The worker lists workspaces through `workspace.list`, identifies SSH hosts by their `ssh:` host id, opens a background terminal with a fixed read-only command, and parses its output. It reports no SSH workspace, terminal failures, timeouts, and empty data in the panel. No user-provided value is interpolated into the command.
+The worker combines `workspace.list`, `workspace.readContext`, and `terminal.list`. SSH workspaces are recognized by an `ssh:` host id, while a focused local workspace also exposes its current terminals as manually selectable candidates. Terminal titles that look like SSH are ordered first, but the panel lets you choose the actual SSH terminal. Remote workspaces use a dedicated terminal, and selected existing terminals receive the same fixed read-only command. The panel reports missing candidates, terminal failures, timeouts, and empty data. No user-provided value is interpolated into the command.
+
+Current release: `0.2.1`. This release discovers SSH terminals from the focused workspace context even when the workspace has no SSH host id.
