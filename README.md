@@ -1,6 +1,6 @@
 # Orca SSH resource panel
 
-This repository does not contain an installed Orca plugin SDK or a documented right-sidebar extension API. The project therefore provides a standalone, embeddable panel with a small HTTP boundary. Orca can host `static/index.html` in a right-side webview and proxy `/api/*` to `server.py`; when an official extension API is available, only this boundary needs adapting.
+This repository does not contain an installed Orca plugin SDK or a documented right-sidebar extension API. A search of the local Orca resources and publicly accessible repositories found no official contract to implement. The project therefore ships a self-contained adapter package with an explicitly non-official `orca-plugin.json` manifest. Orca hosts can load `static/index.html` in a right-side webview and proxy `/api/*` to `server.py` through the contract in [PLUGIN.md](PLUGIN.md).
 
 ## Run
 
@@ -16,6 +16,19 @@ Enter a host and optional user/port, then select **Connect / refresh**. The targ
 ## Boundary
 
 `GET /api/status` returns `{connected, target, error, metrics}`. `POST /api/connection` accepts `{host, user?, port?}` and immediately validates the profile. `GET /api/refresh` executes fixed read-only commands over SSH. The server binds to loopback by default. This is a standalone implementation and does not claim to call an Orca API.
+
+## Build and install the adapter bundle
+
+```sh
+python3 packaging/build_plugin.py
+```
+
+This creates `dist/orca-ssh-resource-panel-0.1.0.zip`, containing the
+manifest, service, webview, and installation contract. Extract it and let an
+Orca host adapter run the manifest's service command from the extracted
+directory. The manifest's `sidebar.location` is a hint for hosts with a
+right-sidebar webview entry. There is no native Orca registration until Orca
+publishes an extension API, so hosts must provide this small adapter boundary.
 
 ## Tests
 

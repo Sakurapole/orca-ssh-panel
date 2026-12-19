@@ -1,0 +1,12 @@
+{
+  "manifestVersion": 1,
+  "manifestType": "orca-adapter",
+  "id": "com.orca.ssh-resource-panel",
+  "name": "SSH resource panel",
+  "version": "0.1.0",
+  "description": "Read-only CPU, memory, disk, process, and network metrics over SSH.",
+  "entry": {"kind": "webview", "path": "static/index.html", "sidebar": {"title": "SSH resources", "location": "right"}},
+  "service": {"command": ["python3", "server.py", "--bind", "127.0.0.1", "--port", "8765"], "health": "/api/status"},
+  "permissions": ["localhost", "ssh-client"],
+  "files": ["server.py", "static/index.html", "README.md", "PLUGIN.md"]
+}
