@@ -1,89 +1,170 @@
-import { atom, Badge, Button, Card, Heading, plugin, Progress, read, Row, Select, set, Stack, Table, Text, type PanelContext } from 'orca'
-import type { Metrics, Workspace } from './protocol'
+import { atom, Badge, Button, Card, Collapsible, Heading, on, plugin, Progress, read, Row, Select, set, Stack, Table, Text, type PanelContext } from 'orca'
+import type { Diagnostic, Discovery, Metrics, Stage } from './protocol'
 
-const workspaces = atom<Workspace[]>('workspaces', [])
-const selectedId = atom<string>('selected-workspace', '')
-const selectedTerminalId = atom<string>('selected-terminal', '')
-const metrics = atom<Metrics | null>('metrics', null)
-const status = atom<string>('status', 'Loading SSH workspaces…')
-const error = atom<string | null>('error', null)
+const discovery = atom<Discovery | null>(null)
+const selected = atom('')
+const metrics = atom<Metrics | null>(null)
+const status = atom('正在检测当前项目')
+const diagnostic = atom<Diagnostic | null>(null)
+const cleanup = atom<Diagnostic | null>(null)
+const busy = atom(false)
+const checking = atom(false)
+let generation = 0
+let detection = 0
+let manual = false
+let eventSignature: string | undefined
 
-const errorText: Record<string, string> = {
-  'no-ssh-workspace': 'No SSH workspace or identifiable SSH terminal is available. Open an SSH terminal, then refresh.',
-  'terminal-error': 'The metrics terminal failed.',
-  timeout: 'The metrics terminal timed out.',
-  'empty-data': 'The SSH host returned no complete metrics.',
-  'invalid-data': 'The SSH host returned invalid metrics.'
+const stageLabels: Record<Stage, string> = {
+  discover: '检测工作区', mapping: '映射远程主机', start: '启动后台采集', read: '读取完整采集结果',
+  parse: '解析指标', cleanup: '清理后台终端'
+}
+const errorLabels: Record<string, string> = {
+  no_focus: '当前没有聚焦工作区', focus_id_missing: '当前工作区未提供可映射的 ID',
+  focus_unmapped: '无法唯一映射当前工作区', remote_host_unconfirmed: '当前工作区的远程主机归属未确认',
+  target_required: '请选择远程工作区', target_changed: '目标已切换或无法确认，请重新检测',
+  capability_denied: '插件缺少主机 API 授权', not_permitted: '当前主机 API 不允许此操作',
+  unknown_method: '当前 Orca 版本不支持此 API', read_timeout: '等待采集完整输出超时',
+  timeout: '主机 API 请求超时', empty_or_invalid_data: '未获得有效 Linux 指标',
+  partial_data: '部分指标不可用，远端命令或权限可能受限', action_failed: '主机操作失败，请检查远端连接状态'
 }
 
-async function loadWorkspaces(): Promise<void> {
-  try {
-    const result = await plugin.request('workspaces.list')
-    set(workspaces, result.workspaces)
-    const preferred = result.focusedId ?? result.workspaces[0]?.id ?? ''
-    set(selectedId, preferred)
-    const preferredWorkspace = result.workspaces.find((item) => item.id === preferred)
-    const preferredTerminal = preferredWorkspace?.terminals.find((item) => item.sshLikely) ?? null
-    set(selectedTerminalId, preferredTerminal?.id ?? '')
-    if (!preferred) set(status, 'No SSH workspace')
-  } catch {
-    set(error, 'Unable to list workspaces')
-  }
+function clear(): void {
+  generation++
+  set(metrics, null)
+  set(diagnostic, null)
+  set(cleanup, null)
+  set(busy, false)
 }
 
 async function refresh(): Promise<void> {
-  set(status, 'Refreshing…')
-  set(error, null)
+  const found = read(discovery)
+  const targetId = read(selected)
+  if (!found || !targetId || read(busy) || read(checking)) return
+  clear()
+  const requestId = generation
+  set(busy, true)
+  set(status, '正在确认采集目标')
   try {
-    const result = await plugin.request('metrics.refresh', { workspaceId: read(selectedId), terminalId: read(selectedTerminalId) })
+    const result = await plugin.request('metrics.refresh', { targetId, focusKey: found.focusKey, manual, requestId }, { timeoutMs: 60000 })
+    if (requestId !== generation) return
     set(metrics, result.metrics)
-    if (result.workspace && result.workspace.id !== read(selectedId)) {
-      set(selectedId, result.workspace.id)
-      const preferredTerminal = result.workspace.terminals.find((item) => item.sshLikely)
-      set(selectedTerminalId, preferredTerminal?.id ?? '')
-    }
-    if (result.error) {
-      set(error, errorText[result.error] ?? 'Unable to read metrics')
-      set(status, 'Refresh failed')
-    } else set(status, 'Updated just now')
+    set(diagnostic, result.diagnostic)
+    set(cleanup, result.cleanup)
+    set(status, result.metrics ? '连接成功 · 已更新' : '采集失败')
   } catch {
-    set(metrics, null)
-    set(error, 'Worker request failed')
-    set(status, 'Refresh failed')
+    if (requestId !== generation) return
+    set(diagnostic, { stage: 'read', code: 'request_failed' })
+    set(status, '采集请求失败')
+  } finally {
+    if (requestId === generation) set(busy, false)
   }
 }
 
-export function setup(ctx: PanelContext): void {
-  void loadWorkspaces().then(refresh)
-  ctx.subscriptions.push(plugin.on('workspace.changed', () => void loadWorkspaces()))
+async function detect(force = false): Promise<void> {
+  const ticket = ++detection
+  set(checking, true)
+  if (force) {
+    clear()
+    set(selected, '')
+    set(discovery, null)
+    set(status, '正在检测当前项目')
+    manual = false
+  }
+  try {
+    const result = await plugin.request('targets.discover')
+    if (ticket !== detection) return
+    set(checking, false)
+    const previous = read(discovery)
+    if (!force && previous?.focusKey === result.focusKey && previous.focusedId === result.focusedId && (!read(selected) || result.targets.some(target => target.id === read(selected)))) {
+      // Opening or closing our own terminal also emits workspace.changed.
+      set(discovery, result)
+      return
+    }
+    clear()
+    manual = false
+    set(discovery, result)
+    set(selected, result.focusedId ?? '')
+    set(diagnostic, result.diagnostic)
+    set(status, result.focusedId ? '已确认远程工作区' : result.targets.length ? '请选择远程工作区' : '无已确认远程工作区')
+    if (result.focusedId) await refresh()
+  } catch {
+    if (ticket !== detection) return
+    set(checking, false)
+    clear()
+    set(discovery, null)
+    set(selected, '')
+    set(diagnostic, { stage: 'discover', code: 'request_failed' })
+    set(status, '检测失败')
+  }
+}
+
+export function setup(ctx: PanelContext): () => void {
+  eventSignature = undefined
+  ctx.subscriptions.push(on('workspace.changed', ({ context }) => {
+    const signature = JSON.stringify(context ? [context.workspaceId, context.displayName, context.branch] : null)
+    const changed = signature !== eventSignature
+    eventSignature = signature
+    // Frames may omit the path-bearing ID. Worker detection uses the full context.
+    if (changed || !context?.workspaceId) void detect(changed)
+  }))
+  ctx.subscriptions.push(plugin.on('metrics.stage', ({ requestId, stage }) => {
+    if (requestId === generation && read(busy)) set(status, stageLabels[stage])
+  }))
+  // The event subscription replays the current context; also initialize if it cannot deliver.
+  if (eventSignature === undefined) void detect(true)
+  const timer = setInterval(() => { if (read(ctx.visible) && read(selected) && !read(busy)) void refresh() }, 30000)
+  return () => { clearInterval(timer); generation++; detection++ }
+}
+
+function bytes(n: number): string {
+  const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB', 'PiB']
+  let index = 0
+  while (n >= 1024 && index < units.length - 1) { n /= 1024; index++ }
+  return `${n.toFixed(index ? 1 : 0)} ${units[index]}`
+}
+
+function Usage({ title, value }: { title: string; value: Metrics['memory'] }) {
+  return <Card title={title}>{value ? <Stack gap="xs"><Text>{bytes(value.used)} / {bytes(value.total)}</Text><Progress label={title} value={value.used / value.total * 100} /></Stack> : <Text muted>不可用</Text>}</Card>
 }
 
 export default function Panel() {
-  const list = read(workspaces)
-  const selected = read(selectedId)
-  const selectedWorkspace = list.find((item) => item.id === selected)
-  const data = read(metrics)
-  const rows = data?.processes.map((process) => ({ key: process.pid, cells: [process.pid, process.command, `${process.cpu}%`, `${process.memory}%`] })) ?? []
-  const networkRows = data?.network.map((item) => ({ key: item.interface, cells: [item.interface, item.received, item.sent] })) ?? []
+  const found = read(discovery)
+  const data = read(checking) ? null : read(metrics)
+  const issue = read(diagnostic)
+  const clean = read(cleanup)
   return (
     <Stack gap="md">
-      <Row justify="between"><Heading>SSH resources</Heading><Badge tone={read(error) ? 'danger' : 'success'}>{read(status)}</Badge></Row>
-      <Select label="SSH workspace" value={selected} options={list.map((item) => ({ value: item.id, label: `${item.name} · ${item.hostId}` }))} placeholder="Select an SSH workspace" onChange={(value) => {
-        set(selectedId, value)
-        const nextWorkspace = list.find((item) => item.id === value)
-        set(selectedTerminalId, nextWorkspace?.terminals.find((item) => item.sshLikely)?.id ?? '')
+      <Heading>服务器资源</Heading>
+      <Badge tone={issue ? 'warning' : data ? 'success' : 'neutral'}>{read(checking) ? '正在检测当前项目' : read(status)}</Badge>
+      <Select label="远程工作区" disabled={read(checking)} value={read(selected)} placeholder="选择已保存的远程工作区" options={(found?.targets ?? []).map(target => ({ value: target.id, label: target.label }))} onChange={value => {
+        clear()
+        manual = true
+        set(selected, value)
+        set(status, '已手动选择目标')
+        void refresh()
       }} />
-      {selectedWorkspace?.kind === 'ssh-terminal' && <Select label="SSH terminal" value={read(selectedTerminalId)} options={selectedWorkspace.terminals.map((item) => ({ value: item.id, label: `${item.title ?? item.id}${item.currentWorkspace ? ' · 当前工作区终端' : ''}` }))} onChange={(value) => set(selectedTerminalId, value)} />}
-      <Button onPress={() => void refresh()} disabled={!selected || (selectedWorkspace?.kind === 'ssh-terminal' && !read(selectedTerminalId))}>Refresh</Button>
-      {read(error) && <Text muted>{read(error)}</Text>}
-      {data && <>
-        <Card title="CPU"><Text>{data.cpu}</Text></Card>
-        <Card title="Memory"><Text>{data.memory}</Text></Card>
-        <Card title="Disk"><Text>{data.disk}</Text></Card>
-        <Card title="Processes"><Table label="Processes" columns={[{ key: 'pid', label: 'PID' }, { key: 'command', label: 'Command' }, { key: 'cpu', label: 'CPU' }, { key: 'memory', label: 'Memory' }]} rows={rows} emptyText="No process data" maxHeight="240px" /></Card>
-        <Card title="Network"><Table label="Network" columns={[{ key: 'interface', label: 'Interface' }, { key: 'received', label: 'Received' }, { key: 'sent', label: 'Sent' }]} rows={networkRows} emptyText="No network data" maxHeight="180px" /></Card>
-      </>}
-      {!data && !read(error) && <Progress label="Waiting for metrics" />}
+      <Row gap="xs"><Button onPress={() => refresh()} disabled={!read(selected) || read(busy) || read(checking)}>刷新</Button><Button variant="ghost" onPress={() => detect(true)}>重新检测</Button></Row>
+      {issue && <Text>{errorLabels[issue.code] ?? `${stageLabels[issue.stage]}失败`}</Text>}
+      {found?.truncated && <Text muted>主机返回的工作区列表不完整。</Text>}
+      {read(busy) && <Progress label="采集中" />}
+      {data && <Stack gap="md">
+        <Card title="CPU 利用率">{data.cpu === null ? <Text muted>不可用</Text> : <Stack gap="xs"><Text>{`${data.cpu.toFixed(1)}%`}</Text><Progress label="CPU" value={data.cpu} /></Stack>}</Card>
+        <Usage title="内存" value={data.memory} />
+        <Usage title="根文件系统" value={data.disk} />
+        <Card title="主要进程"><Table label="进程" columns={[{ key: 'pid', label: 'PID' }, { key: 'command', label: '命令' }, { key: 'cpu', label: 'CPU %' }, { key: 'memory', label: '内存 %' }]} rows={data.processes.map(p => ({ key: String(p.pid), cells: { pid: p.pid, command: p.command, cpu: p.cpu, memory: p.memory } }))} emptyText="不可用" maxHeight="md" /></Card>
+        <Card title="网络"><Table label="网络" columns={[{ key: 'name', label: '接口' }, { key: 'rx', label: '累计接收 / 速率' }, { key: 'tx', label: '累计发送 / 速率' }]} rows={data.network.map((n, i) => ({ key: String(i), cells: { name: n.name, rx: `${bytes(n.received)} / ${bytes(n.receiveRate)}/s`, tx: `${bytes(n.sent)} / ${bytes(n.sendRate)}/s` } }))} emptyText="不可用" maxHeight="md" /></Card>
+        {data.missing.length > 0 && <Text muted>缺少指标：{data.missing.join('、')}</Text>}
+      </Stack>}
+      <Collapsible title="诊断">
+        <Text muted>工作区总数：{found?.workspaceCount ?? 0}</Text>
+        <Text muted>远程项目数：{found?.remoteProjectCount ?? 0}</Text>
+        <Text muted>候选远程工作区：{found?.targets.length ?? 0}</Text>
+        <Text muted>焦点 ID 类型：{found?.focusType ?? 'unknown'}</Text>
+        <Text muted>焦点映射：{found?.focusedId ? '已确认' : '未确认'}</Text>
+        <Text muted>目标选择：{read(selected) ? manual ? '手动' : '自动' : '无'}</Text>
+        {issue && <Text>{stageLabels[issue.stage]} / {issue.code}</Text>}
+        {clean && <Text>清理后台终端 / {clean.code}</Text>}
+      </Collapsible>
     </Stack>
   )
 }

@@ -1,32 +1,23 @@
-export type Terminal = { id: string; title?: string; sshLikely?: boolean; currentWorkspace?: boolean }
-
-export type Workspace = {
-  id: string
-  name: string
-  path: string
-  branch: string | null
-  hostId: string | null
-  kind: 'remote-workspace' | 'ssh-terminal'
-  terminals: Terminal[]
-}
-
+export type Target = { id: string; label: string; host: 'ssh' | 'runtime' }
+export type Stage = 'discover' | 'mapping' | 'start' | 'read' | 'parse' | 'cleanup'
+export type Diagnostic = { stage: Stage; code: string }
+export type Discovery = { targets: Target[]; focusedId: string | null; focusKey: string; diagnostic: Diagnostic | null; truncated: boolean; workspaceCount: number; remoteProjectCount: number; focusType: string }
 export type Metrics = {
-  cpu: string
-  memory: string
-  disk: string
-  processes: Array<{ pid: string; command: string; cpu: string; memory: string }>
-  network: Array<{ interface: string; received: string; sent: string }>
+  cpu: number | null
+  memory: { used: number; total: number } | null
+  disk: { used: number; total: number } | null
+  processes: Array<{ pid: number; command: string; cpu: number; memory: number }>
+  network: Array<{ name: string; received: number; sent: number; receiveRate: number; sendRate: number }>
+  missing: string[]
 }
-
-export type RefreshResult = {
-  workspace: Workspace | null
-  metrics: Metrics | null
-  error?: 'no-ssh-workspace' | 'terminal-error' | 'timeout' | 'empty-data' | 'invalid-data'
-}
+export type RefreshResult = { metrics: Metrics | null; diagnostic: Diagnostic | null; cleanup: Diagnostic | null }
 
 declare module 'orca' {
   interface PluginRequests {
-    'workspaces.list': { output: { workspaces: Workspace[]; focusedId: string | null } }
-    'metrics.refresh': { input: { workspaceId?: string; terminalId?: string }; output: RefreshResult }
+    'targets.discover': { output: Discovery }
+    'metrics.refresh': { input: { targetId: string; focusKey: string; manual: boolean; requestId: number }; output: RefreshResult }
+  }
+  interface PluginPanelEvents {
+    'metrics.stage': { requestId: number; stage: Stage }
   }
 }

@@ -1,114 +1,153 @@
 import type { OrcaWorkerApi } from 'orca/worker'
-import type { Metrics, RefreshResult, Terminal, Workspace } from './protocol'
+import { COMMAND, completeBody, parseMetrics } from './collector'
+import type { Diagnostic, Discovery, RefreshResult, Stage, Target } from './protocol'
 
-const COMMAND = `printf '%s\\n' '__ORCA_METRICS__'; uptime; free -m; df -Pm /; ps -eo pid,comm,pcpu,pmem --sort=-pcpu | head -n 6; cat /proc/net/dev`
-const MAX_WAIT_MS = 5000
+type Workspace = { id: string; name: string; projectId?: string | null; project?: string | null; path: string; hostId: string | null }
+type Project = { id: string; name: string; hostId: string | null }
+type RoutedTarget = Target & { workspaceId: string }
+const READ_TIMEOUT_MS = 15000
 
-function looksLikeSshTerminal(terminal: Terminal): boolean {
-  return typeof terminal.title === 'string' && /(^|[\s:[(])(ssh|remote)([\s:])|@[^\s]+/i.test(terminal.title)
+const keys = new Map<string, string>()
+function key(value: string): string {
+  const known = keys.get(value)
+  if (known) return known
+  const token = crypto.randomUUID()
+  keys.set(value, token)
+  return token
 }
 
-function parseMetrics(lines: string[]): Metrics | null {
-  const marker = lines.findIndex((line) => line.trim() === '__ORCA_METRICS__')
-  if (marker < 0) return null
-  const body = lines.slice(marker + 1).map((line) => line.trim()).filter(Boolean)
-  const memory = body.find((line) => line.startsWith('Mem:'))
-  const disk = body.find((line) => /^\/dev\/\S+\s+\d+/.test(line))
-  const processes = body.filter((line) => /^\d+\s+\S+\s+\d/.test(line)).slice(0, 5).map((line) => {
-    const [pid, command, cpu, memoryUse] = line.split(/\s+/)
-    return { pid, command, cpu, memory: memoryUse }
-  })
-  const network = body.filter((line) => /^[\w.-]+:\s+\d+/.test(line)).map((line) => {
-    const [name, values] = line.split(':')
-    const numbers = values.trim().split(/\s+/)
-    return { interface: name, received: numbers[0] ?? '0', sent: numbers[8] ?? '0' }
-  })
-  const load = body.find((line) => line.includes('load average'))?.match(/load average[s]?:\s*([^,]+)/)?.[1]
-  if (!memory || !disk || !load) return null
-  return { cpu: load, memory: memory.replace(/^Mem:\s*/, ''), disk, processes, network }
+function remoteKind(host: string | null | undefined): Target['host'] | null {
+  if (host?.startsWith('ssh:') && host.length > 4) return 'ssh'
+  if (host?.startsWith('runtime:') && host.length > 8) return 'runtime'
+  return null
 }
 
-async function readUntil(orca: OrcaWorkerApi, terminalId: string): Promise<string[]> {
-  const deadline = Date.now() + MAX_WAIT_MS
-  while (Date.now() < deadline) {
-    const result = await orca.host.call('terminal.read', { terminalId, maxLines: 200 }) as { lines: string[] }
-    if (result.lines.some((line) => line.trim() === '__ORCA_METRICS__')) return result.lines
-    await new Promise((resolve) => setTimeout(resolve, 100))
-  }
-  throw new Error('timeout')
+// v1.4.308 canonicalWorktreeIdentity encodes executionHostId and instanceId,
+// independently of the mutable repoId::path locator. The plugin projection adds identity:.
+// For a legacy raw focused locator, match the exact project ID + path only if unique.
+function identityHost(id: string): string | null {
+  const match = /^identity:wt2:([^:]+):[^:]+$/.exec(id)
+  if (!match) return null
+  try { return decodeURIComponent(match[1]) } catch { return null }
 }
 
-async function terminalsFor(orca: OrcaWorkerApi, workspaceId: string): Promise<Terminal[]> {
-  try {
-    const result = await orca.host.call('terminal.list', { workspaceId }) as { terminals: Terminal[] }
-    return result.terminals ?? []
-  } catch {
-    return []
-  }
+function focusMatches(id: string, row: Workspace): boolean {
+  if (id === row.id) return true
+  if (id.startsWith('identity:') || id.startsWith('folder:')) return false
+  return Boolean(identityHost(row.id) && row.projectId && id === row.projectId + '::' + row.path)
 }
 
-function orderTerminals(terminals: Terminal[], currentIds: Set<string>): Terminal[] {
-  return terminals.map((terminal) => ({ ...terminal, sshLikely: looksLikeSshTerminal(terminal), currentWorkspace: currentIds.has(terminal.id) })).sort((a, b) => Number(Boolean(b.sshLikely)) - Number(Boolean(a.sshLikely)))
+function route(row: Workspace, projects: Project[]): RoutedTarget | null {
+  const qualifiedHost = identityHost(row.id)
+  const recordedHost = row.hostId ?? qualifiedHost
+  const matches = projects.filter(item => item.id === row.projectId)
+  const matchingHost = recordedHost ? matches.filter(item => item.hostId === recordedHost) : matches
+  if (matches.length && matchingHost.length !== 1) return null
+  const project = matchingHost[0]
+  // workspace.list preserves the optional recorded host; project.list projects the
+  // authoritative executionHostId/legacy connectionId. Conflicting evidence is unsafe.
+  const hosts = [row.hostId, project?.hostId, qualifiedHost].filter((host): host is string => Boolean(host))
+  if (new Set(hosts).size !== 1) return null
+  const host = remoteKind(hosts[0])
+  if (!host) return null
+  return { id: key(row.id + '\0' + hosts[0]), workspaceId: row.id, label: [project?.name ?? row.project, row.name, hosts[0]].filter(Boolean).join(' · '), host }
+}
+
+function codeOf(error: unknown): string {
+  const code = (error as { code?: unknown } | null)?.code
+  // Only known host error identifiers reach diagnostics, never messages/paths.
+  const allowed = ['invalid_request', 'invalid_params', 'unknown_method', 'capability_denied', 'consent_required', 'not_permitted', 'rate_limited', 'unavailable', 'action_failed', 'cancelled', 'timeout', 'conflict', 'too_large']
+  return typeof code === 'string' && allowed.includes(code) ? code : 'unexpected_error'
 }
 
 export default function activate(orca: OrcaWorkerApi): void {
-  orca.panels.handle('workspaces.list', async () => {
-    const [listed, context] = await Promise.all([
-      orca.host.call('workspace.list', {}) as Promise<{ workspaces: Array<Omit<Workspace, 'kind' | 'terminals'>> }>,
-      orca.host.call('workspace.readContext', {}) as Promise<{ workspaceId?: string; terminals?: Terminal[] } | null>
-    ])
-    const focusedId = context?.workspaceId ?? null
-    const candidates: Workspace[] = []
-    for (const item of listed.workspaces) {
-      const terminals = await terminalsFor(orca, item.id)
-      const focusedTerminals = item.id === focusedId ? context?.terminals ?? [] : []
-      const allTerminals = orderTerminals([...terminals, ...focusedTerminals.filter((candidate) => !terminals.some((terminal) => terminal.id === candidate.id))], new Set(focusedTerminals.map((terminal) => terminal.id)))
-      if (item.hostId?.startsWith('ssh:')) candidates.push({ ...item, kind: 'remote-workspace', terminals: allTerminals })
-      else {
-        const sshTerminals = allTerminals.filter((terminal) => terminal.sshLikely)
-        if (sshTerminals.length || item.id === focusedId) candidates.push({ ...item, kind: 'ssh-terminal', terminals: allTerminals })
-      }
-    }
-    return { workspaces: candidates, focusedId: candidates.some((item) => item.id === focusedId) ? focusedId : null }
-  })
+  function failure(stage: Stage, code: string): Diagnostic {
+    orca.log(`ssh-resource-panel stage=${stage} code=${code}`)
+    return { stage, code }
+  }
 
-  orca.panels.handle('metrics.refresh', async ({ workspaceId, terminalId }: { workspaceId?: string; terminalId?: string }): Promise<RefreshResult> => {
-    const discovered = await (async () => {
-      const result = await orca.host.call('workspace.list', {}) as { workspaces: Array<Omit<Workspace, 'kind' | 'terminals'>> }
-      const context = await orca.host.call('workspace.readContext', {}) as { workspaceId?: string; terminals?: Terminal[] } | null
-      const candidates: Workspace[] = []
-      for (const item of result.workspaces) {
-        const listed = await terminalsFor(orca, item.id)
-        const current = item.id === context?.workspaceId ? context?.terminals ?? [] : []
-        const merged = orderTerminals([...listed, ...current.filter((t) => !listed.some((x) => x.id === t.id))], new Set(current.map((terminal) => terminal.id)))
-        if (item.hostId?.startsWith('ssh:')) candidates.push({ ...item, kind: 'remote-workspace', terminals: merged })
-        else {
-          const ssh = merged.filter((terminal) => terminal.sshLikely)
-          if (ssh.length || item.id === context?.workspaceId) candidates.push({ ...item, kind: 'ssh-terminal', terminals: merged })
-        }
-      }
-      return candidates
-    })()
-    if (!discovered.length) return { workspace: null, metrics: null, error: 'no-ssh-workspace' }
-    const workspace = discovered.find((item) => item.id === workspaceId) ?? discovered[0]
-    let activeTerminalId = terminalId && workspace.terminals.some((item) => item.id === terminalId) ? terminalId : workspace.terminals[0]?.id
-    let createdTerminal = false
+  async function discover(): Promise<{ output: Discovery; routes: RoutedTarget[] }> {
+    let stage: Stage = 'discover'
     try {
-      if (workspace.kind === 'remote-workspace') {
-        const created = await orca.host.call('terminal.create', { workspaceId: workspace.id, title: 'SSH resource metrics', command: COMMAND }) as { terminalId: string }
-        activeTerminalId = created.terminalId
-        createdTerminal = true
-      } else if (activeTerminalId) {
-        await orca.host.call('terminal.sendText', { terminalId: activeTerminalId, text: COMMAND, enter: true })
-      }
-      if (!activeTerminalId) return { workspace, metrics: null, error: 'terminal-error' }
-      const metrics = parseMetrics(await readUntil(orca, activeTerminalId))
-      return metrics ? { workspace, metrics } : { workspace, metrics: null, error: 'empty-data' }
+      const [contextResult, listedResult, projectResult] = await Promise.allSettled([
+        orca.host.call('workspace.readContext', {}),
+        orca.host.call('workspace.list', {}),
+        orca.host.call('project.list', {})
+      ])
+      if (listedResult.status === 'rejected') throw listedResult.reason
+      const listed = listedResult.value
+      const context = contextResult.status === 'fulfilled' ? contextResult.value : null
+      const projects = projectResult.status === 'fulfilled' ? projectResult.value : { projects: [], truncated: true }
+      const apiFailure = contextResult.status === 'rejected' ? contextResult.reason : projectResult.status === 'rejected' ? projectResult.reason : null
+      stage = 'mapping'
+      const routes = listed.workspaces.filter(row => listed.workspaces.filter(other => other.id === row.id).length === 1).map(row => route(row, projects.projects)).filter((item): item is RoutedTarget => item !== null)
+      const focusKey = key(context ? context.workspaceId ?? 'missing-context-id' : 'none')
+      const focusType = !context ? 'none' : !context.workspaceId ? 'missing' : context.workspaceId.startsWith('identity:') ? 'identity' : context.workspaceId.startsWith('folder:') ? 'folder' : 'raw'
+      const matches = context?.workspaceId ? listed.workspaces.filter(row => focusMatches(context.workspaceId!, row)) : []
+      // A bare worktree ID can refer to several host copies. A truncated list cannot prove uniqueness.
+      const exactQualified = context?.workspaceId?.startsWith('identity:') || context?.workspaceId?.startsWith('folder:')
+      const match = matches.length === 1 && (!listed.truncated || exactQualified) ? matches[0] : null
+      const focused = match ? routes.find(target => target.workspaceId === match.id) : undefined
+      const diagnostic = apiFailure ? failure('discover', codeOf(apiFailure)) : focused ? null : failure('mapping', !context ? 'no_focus' : !context.workspaceId ? 'focus_id_missing' : !match ? 'focus_unmapped' : 'remote_host_unconfirmed')
+      return { output: { targets: routes.map(({ workspaceId: _, ...target }) => target), focusedId: focused?.id ?? null, focusKey, diagnostic, truncated: listed.truncated || projects.truncated, workspaceCount: listed.workspaces.length, remoteProjectCount: projects.projects.filter(item => remoteKind(item.hostId)).length, focusType }, routes }
     } catch (error) {
-      return { workspace, metrics: null, error: error instanceof Error && error.message === 'timeout' ? 'timeout' : 'terminal-error' }
+      return { output: { targets: [], focusedId: null, focusKey: '', diagnostic: failure(stage, codeOf(error)), truncated: false, workspaceCount: 0, remoteProjectCount: 0, focusType: 'unknown' }, routes: [] }
+    }
+  }
+
+  orca.panels.handle('targets.discover', async () => (await discover()).output)
+  orca.panels.handle('metrics.refresh', async (input): Promise<RefreshResult> => {
+    const result: RefreshResult = { metrics: null, diagnostic: null, cleanup: null }
+    let stage: Stage = 'mapping'
+    let terminalId: string | undefined
+    let readDeadline = Infinity
+    const progress = (next: Stage) => {
+      orca.panels.post('metrics.stage', { requestId: input.requestId, stage: next })
+    }
+    try {
+      if (!input?.targetId || !input.focusKey) {
+        result.diagnostic = failure(stage, 'target_required')
+        return result
+      }
+      const { output, routes } = await discover()
+      const target = routes.find(item => item.id === input.targetId)
+      if (!target || output.focusKey !== input.focusKey || (input.manual !== true && output.focusedId !== target.id)) {
+        result.diagnostic = output.diagnostic?.stage === 'discover' ? output.diagnostic : failure(stage, 'target_changed')
+        return result
+      }
+      stage = 'start'
+      progress(stage)
+      const created = await orca.host.call('terminal.create', { workspaceId: target.workspaceId, title: 'SSH resource metrics', command: COMMAND })
+      terminalId = created.terminalId
+      stage = 'read'
+      progress(stage)
+      const deadline = Date.now() + READ_TIMEOUT_MS
+      readDeadline = deadline
+      let body: string | null = null
+      while (Date.now() < deadline) {
+        const signal = AbortSignal.timeout(Math.max(1, deadline - Date.now()))
+        const response = await orca.host.call('terminal.read', { terminalId, maxLines: 2000 }, { signal })
+        body = completeBody(response.lines)
+        if (body !== null) break
+        await new Promise(resolve => setTimeout(resolve, 150))
+      }
+      if (body === null) {
+        result.diagnostic = failure(stage, 'read_timeout')
+        return result
+      }
+      stage = 'parse'
+      progress(stage)
+      result.metrics = parseMetrics(body)
+      if (!result.metrics) result.diagnostic = failure(stage, 'empty_or_invalid_data')
+      else if (result.metrics.missing.length) result.diagnostic = failure(stage, 'partial_data')
+      return result
+    } catch (error) {
+      result.diagnostic = failure(stage, stage === 'read' && (codeOf(error) === 'timeout' || Date.now() >= readDeadline) ? 'read_timeout' : codeOf(error))
+      return result
     } finally {
-      if (createdTerminal && activeTerminalId) {
-        try { await orca.host.call('terminal.close', { terminalId: activeTerminalId }) } catch { /* terminal may already be gone */ }
+      if (terminalId) {
+        try { await orca.host.call('terminal.close', { terminalId }) }
+        catch (error) { result.cleanup = failure('cleanup', codeOf(error)) }
       }
     }
   })

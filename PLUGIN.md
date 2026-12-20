@@ -1,19 +1,21 @@
-# Orca plugin metadata
+# 插件实现
 
-`orca-plugin.json` follows manifest version 2. It declares a `trusted-worker` execution profile, `src/worker.ts` as `main`, and a components sidebar panel in `src/panel.tsx` with the `gauge` right-sidebar icon. The worker requests only `workspace:read`, `terminal:send`, and `terminal:read`.
-
-## Install
-
-Install the repository with Orca's official Git installer:
+此社区插件遵循 Orca manifest v2 和 trusted-worker 执行规范。面板使用 Orca components，worker 通过 `plugin.request` 响应请求。安装使用 Git URL：
 
 ```sh
 orca plugin install https://github.com/Sakurapole/orca-ssh-panel.git
 ```
 
-For a local checkout, use `orca plugin validate . --json`, `orca plugin test . --json`, and `orca plugin check . --json`. Publishing and repository release are handled separately.
+当前版本 0.2.2。
 
-## Runtime behavior
+## 目标识别
 
-The worker calls `workspace.list`, `workspace.readContext`, and `terminal.list`. Remote workspaces whose `hostId` begins with `ssh:` use a dedicated terminal. When the focused workspace is local, its context terminals are offered as candidates even when their titles do not mention SSH, with SSH-like titles ordered first and an explicit manual terminal selector. A refresh sends a fixed read-only command to the selected existing terminal or creates a dedicated one for a remote workspace, reads output with `terminal.read`, and closes only terminals it created. The panel receives results with `plugin.request` and shows connection status, candidate selection, errors, and empty-data states.
+`workspace.readContext` 提供焦点上下文，`workspace.list` 提供可路由的工作区 ID，`project.list` 提供项目的执行主机。Orca 1.4.308 的工作区投影将持久身份表示为 `identity:wt2:<host>:<instance>`，也支持原始 `repoId::path` 和 `folder:<id>`。工作区的 hostId 可能为空，此时通过项目主机和持久身份确定归属。仅允许确认的 SSH 或 runtime 远程主机。原始 ID 必须与项目 ID、路径唯一匹配；冲突或未知归属时保留明确的远程工作区候选供手动选择。组件通过 Orca 的 workspace.changed 事件跟随焦点，无需现有 SSH 终端。
 
-The current manifest version is `0.2.1`.
+## 采集和诊断
+
+Worker 重新核验目标后，调用 `terminal.create` 在所选工作区启动专用后台采集终端。固定命令使用 Linux /proc、df、ps 和 awk，采集约一秒的 CPU 与网络增量，并读取内存、根文件系统及进程指标。通过 `terminal.read` 等待完整标记，最后仅关闭自身创建的终端。命令无需用户输入，不读取用户已有终端；部分命令不可用时报告缺失指标。授权能力为 workspace:read、terminal:send、terminal:read。
+
+面板显示中文状态、错误码及脱敏诊断。Worker 日志仅记录失败阶段和错误码，避免记录原始终端输出和敏感路径。可见面板每 30 秒刷新，也支持手动刷新与重新检测。
+
+开发与验证命令见 README。
