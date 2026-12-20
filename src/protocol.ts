@@ -1,7 +1,25 @@
 export type Target = { id: string; label: string; host: 'ssh' | 'runtime' }
 export type Stage = 'discover' | 'mapping' | 'start' | 'read' | 'parse' | 'cleanup'
 export type Diagnostic = { stage: Stage; code: string }
-export type Discovery = { targets: Target[]; focusedId: string | null; focusKey: string; diagnostic: Diagnostic | null; truncated: boolean; workspaceCount: number; remoteProjectCount: number; focusType: string }
+export type Projection = {
+  workspaceCount: number
+  remoteWorkspaceCount: number
+  projectCount: number
+  remoteProjectCount: number
+  focusType: 'none' | 'missing' | 'identity' | 'folder' | 'raw' | 'unknown'
+  focusMatches: number
+  focusWorkspaceHost: 'unlisted' | 'ambiguous' | 'missing' | 'local' | 'ssh' | 'runtime' | 'unknown'
+  focusProjectLink: 'absent' | 'unlisted' | 'listed'
+  workspacesTruncated: boolean
+  projectsTruncated: boolean
+}
+export type Discovery = {
+  targets: Target[]
+  focusedId: string | null
+  focusKey: string
+  diagnostic: Diagnostic | null
+  projection: Projection | null
+}
 export type Metrics = {
   cpu: number | null
   memory: { used: number; total: number } | null

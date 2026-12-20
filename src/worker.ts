@@ -1,6 +1,6 @@
 import type { OrcaWorkerApi } from 'orca/worker'
 import { COMMAND, completeBody, parseMetrics } from './collector'
-import type { Diagnostic, Discovery, RefreshResult, Stage, Target } from './protocol'
+import type { Diagnostic, Discovery, Projection, RefreshResult, Stage, Target } from './protocol'
 
 type Workspace = { id: string; name: string; projectId?: string | null; project?: string | null; path: string; hostId: string | null }
 type Project = { id: string; name: string; hostId: string | null }
@@ -37,12 +37,13 @@ function focusMatches(id: string, row: Workspace): boolean {
   return Boolean(identityHost(row.id) && row.projectId && id === row.projectId + '::' + row.path)
 }
 
-function route(row: Workspace, projects: Project[]): RoutedTarget | null {
+function route(row: Workspace, projects: Project[], incompleteProjects: boolean): RoutedTarget | null {
   const qualifiedHost = identityHost(row.id)
   const recordedHost = row.hostId ?? qualifiedHost
   const matches = projects.filter(item => item.id === row.projectId)
   const matchingHost = recordedHost ? matches.filter(item => item.hostId === recordedHost) : matches
   if (matches.length && matchingHost.length !== 1) return null
+  if (!recordedHost && incompleteProjects) return null
   const project = matchingHost[0]
   // workspace.list preserves the optional recorded host; project.list projects the
   // authoritative executionHostId/legacy connectionId. Conflicting evidence is unsafe.
@@ -80,18 +81,54 @@ export default function activate(orca: OrcaWorkerApi): void {
       const projects = projectResult.status === 'fulfilled' ? projectResult.value : { projects: [], truncated: true }
       const apiFailure = contextResult.status === 'rejected' ? contextResult.reason : projectResult.status === 'rejected' ? projectResult.reason : null
       stage = 'mapping'
-      const routes = listed.workspaces.filter(row => listed.workspaces.filter(other => other.id === row.id).length === 1).map(row => route(row, projects.projects)).filter((item): item is RoutedTarget => item !== null)
-      const focusKey = key(context ? context.workspaceId ?? 'missing-context-id' : 'none')
-      const focusType = !context ? 'none' : !context.workspaceId ? 'missing' : context.workspaceId.startsWith('identity:') ? 'identity' : context.workspaceId.startsWith('folder:') ? 'folder' : 'raw'
-      const matches = context?.workspaceId ? listed.workspaces.filter(row => focusMatches(context.workspaceId!, row)) : []
-      // A bare worktree ID can refer to several host copies. A truncated list cannot prove uniqueness.
-      const exactQualified = context?.workspaceId?.startsWith('identity:') || context?.workspaceId?.startsWith('folder:')
-      const match = matches.length === 1 && (!listed.truncated || exactQualified) ? matches[0] : null
-      const focused = match ? routes.find(target => target.workspaceId === match.id) : undefined
-      const diagnostic = apiFailure ? failure('discover', codeOf(apiFailure)) : focused ? null : failure('mapping', !context ? 'no_focus' : !context.workspaceId ? 'focus_id_missing' : !match ? 'focus_unmapped' : 'remote_host_unconfirmed')
-      return { output: { targets: routes.map(({ workspaceId: _, ...target }) => target), focusedId: focused?.id ?? null, focusKey, diagnostic, truncated: listed.truncated || projects.truncated, workspaceCount: listed.workspaces.length, remoteProjectCount: projects.projects.filter(item => remoteKind(item.hostId)).length, focusType }, routes }
+      const rowCounts = new Map<string, number>()
+      for (const row of listed.workspaces) rowCounts.set(row.id, (rowCounts.get(row.id) ?? 0) + 1)
+      const routes = listed.workspaces.flatMap(row => {
+        // Raw selectors (including folder:<id>) must not name host twins omitted from a page.
+        if (rowCounts.get(row.id) !== 1 || (listed.truncated && !identityHost(row.id))) return []
+        const target = route(row, projects.projects, projects.truncated)
+        return target ? [target] : []
+      })
+      const focusId = context?.workspaceId
+      const focusKey = key(context ? focusId ?? 'missing-context-id' : 'none')
+      const focusType = !context ? 'none' : !focusId ? 'missing' : focusId.startsWith('identity:') ? 'identity' : focusId.startsWith('folder:') ? 'folder' : 'raw'
+      const matches = focusId ? listed.workspaces.filter(row => focusMatches(focusId, row)) : []
+      const match = matches.length === 1 ? matches[0] : undefined
+      const focused = match && (!listed.truncated || Boolean(focusId && identityHost(focusId)))
+        ? routes.find(target => target.workspaceId === match.id)
+        : undefined
+      const projection: Projection = {
+        workspaceCount: listed.workspaces.length,
+        remoteWorkspaceCount: listed.workspaces.filter(row => remoteKind(row.hostId)).length,
+        projectCount: projects.projects.length,
+        remoteProjectCount: projects.projects.filter(row => remoteKind(row.hostId)).length,
+        focusType,
+        focusMatches: matches.length,
+        focusWorkspaceHost: matches.length > 1 ? 'ambiguous' : !match ? 'unlisted' :
+          !match.hostId ? 'missing' : match.hostId === 'local' ? 'local' : remoteKind(match.hostId) ?? 'unknown',
+        focusProjectLink: !match?.projectId ? 'absent' : projects.projects.some(row => row.id === match.projectId) ? 'listed' : 'unlisted',
+        workspacesTruncated: listed.truncated,
+        projectsTruncated: projects.truncated
+      }
+      let diagnostic: Diagnostic | null = null
+      if (apiFailure) diagnostic = failure('discover', codeOf(apiFailure))
+      else if (!focused) {
+        let reason: string
+        if (!context) reason = 'no_focus'
+        else if (!focusId) reason = 'focus_id_missing'
+        else if (matches.length > 1) reason = 'focus_ambiguous'
+        else if (focusType === 'folder' && !match) reason = listed.truncated ? 'focus_folder_list_incomplete' : 'focus_folder_not_listed'
+        else if (focusType === 'folder' && match && !match.hostId && !match.projectId) reason = 'focus_folder_host_missing'
+        else if (!match) reason = 'focus_unmapped'
+        else if (match.hostId === 'local' || identityHost(match.id) === 'local') reason = 'focus_local'
+        else if (listed.truncated || projects.truncated) reason = 'host_projection_incomplete'
+        else reason = 'remote_host_unconfirmed'
+        diagnostic = failure('mapping', reason)
+        orca.log(`ssh-resource-panel projection=${JSON.stringify(projection)}`)
+      }
+      return { output: { targets: routes.map(({ workspaceId: _, ...target }) => target), focusedId: focused?.id ?? null, focusKey, diagnostic, projection }, routes }
     } catch (error) {
-      return { output: { targets: [], focusedId: null, focusKey: '', diagnostic: failure(stage, codeOf(error)), truncated: false, workspaceCount: 0, remoteProjectCount: 0, focusType: 'unknown' }, routes: [] }
+      return { output: { targets: [], focusedId: null, focusKey: '', diagnostic: failure(stage, codeOf(error)), projection: null }, routes: [] }
     }
   }
 

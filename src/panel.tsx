@@ -20,7 +20,14 @@ const stageLabels: Record<Stage, string> = {
 }
 const errorLabels: Record<string, string> = {
   no_focus: '当前没有聚焦工作区', focus_id_missing: '当前工作区未提供可映射的 ID',
-  focus_unmapped: '无法唯一映射当前工作区', remote_host_unconfirmed: '当前工作区的远程主机归属未确认',
+  focus_unmapped: '工作区列表中没有与焦点 ID 对应的工作区',
+  focus_ambiguous: '多个工作区与焦点 ID 对应，无法确认主机',
+  focus_folder_not_listed: 'Orca 提供了焦点文件夹 ID，但工作区列表中没有这一项',
+  focus_folder_list_incomplete: 'Orca 返回的工作区列表不完整，未找到焦点文件夹',
+  focus_folder_host_missing: 'Orca 列出了焦点文件夹，但未向插件提供主机或项目关联',
+  focus_local: 'Orca 将当前工作区标记为本机',
+  host_projection_incomplete: 'Orca 返回的列表不完整，无法验证工作区主机',
+  remote_host_unconfirmed: '当前工作区的远程主机归属未确认',
   target_required: '请选择远程工作区', target_changed: '目标已切换或无法确认，请重新检测',
   capability_denied: '插件缺少主机 API 授权', not_permitted: '当前主机 API 不允许此操作',
   unknown_method: '当前 Orca 版本不支持此 API', read_timeout: '等待采集完整输出超时',
@@ -132,6 +139,11 @@ export default function Panel() {
   const data = read(checking) ? null : read(metrics)
   const issue = read(diagnostic)
   const clean = read(cleanup)
+  const projection = found?.projection
+  const needsSetup = found?.targets.length === 0 && issue?.stage === 'mapping' &&
+    ['focus_folder_not_listed', 'focus_folder_list_incomplete', 'focus_folder_host_missing'].includes(issue.code)
+  const hostLabels = { unlisted: '没有对应项', ambiguous: '多项匹配', missing: '未提供', local: '本机', ssh: 'SSH', runtime: '配对服务器', unknown: '未知' }
+  const projectLabels = { absent: '未提供', unlisted: '项目未列出', listed: '项目已列出' }
   return (
     <Stack gap="md">
       <Heading>服务器资源</Heading>
@@ -145,7 +157,8 @@ export default function Panel() {
       }} />
       <Row gap="xs"><Button onPress={() => refresh()} disabled={!read(selected) || read(busy) || read(checking)}>刷新</Button><Button variant="ghost" onPress={() => detect(true)}>重新检测</Button></Row>
       {issue && <Text>{errorLabels[issue.code] ?? `${stageLabels[issue.stage]}失败`}</Text>}
-      {found?.truncated && <Text muted>主机返回的工作区列表不完整。</Text>}
+      {needsSetup && <Text muted>在 Orca 的项目设置中确认该目录已登记在已连接的 SSH 主机下，然后从该主机的项目条目打开工作区并重新检测。</Text>}
+      {(projection?.workspacesTruncated || projection?.projectsTruncated) && <Text muted>Orca 返回的列表不完整。</Text>}
       {read(busy) && <Progress label="采集中" />}
       {data && <Stack gap="md">
         <Card title="CPU 利用率">{data.cpu === null ? <Text muted>不可用</Text> : <Stack gap="xs"><Text>{`${data.cpu.toFixed(1)}%`}</Text><Progress label="CPU" value={data.cpu} /></Stack>}</Card>
@@ -156,10 +169,14 @@ export default function Panel() {
         {data.missing.length > 0 && <Text muted>缺少指标：{data.missing.join('、')}</Text>}
       </Stack>}
       <Collapsible title="诊断">
-        <Text muted>工作区总数：{found?.workspaceCount ?? 0}</Text>
-        <Text muted>远程项目数：{found?.remoteProjectCount ?? 0}</Text>
+        {projection && <Stack gap="xs">
+          <Text muted>workspace.list · 工作区 {projection.workspaceCount}，明确标记为远端 {projection.remoteWorkspaceCount}{projection.workspacesTruncated ? '（列表不完整）' : ''}</Text>
+          <Text muted>project.list · 项目 {projection.projectCount}，远程 {projection.remoteProjectCount}{projection.projectsTruncated ? '（列表不完整）' : ''}</Text>
+          <Text muted>workspace.readContext · 焦点 ID 类型 {projection.focusType}，列表匹配 {projection.focusMatches} 项</Text>
+          <Text muted>焦点 hostId · {hostLabels[projection.focusWorkspaceHost]}</Text>
+          <Text muted>焦点 projectId · {projectLabels[projection.focusProjectLink]}</Text>
+        </Stack>}
         <Text muted>候选远程工作区：{found?.targets.length ?? 0}</Text>
-        <Text muted>焦点 ID 类型：{found?.focusType ?? 'unknown'}</Text>
         <Text muted>焦点映射：{found?.focusedId ? '已确认' : '未确认'}</Text>
         <Text muted>目标选择：{read(selected) ? manual ? '手动' : '自动' : '无'}</Text>
         {issue && <Text>{stageLabels[issue.stage]} / {issue.code}</Text>}

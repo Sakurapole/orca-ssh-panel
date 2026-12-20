@@ -140,3 +140,61 @@ test('project host maps a legacy workspace with missing host metadata', async ()
   assert.equal(found.focusedId, found.targets[0].id)
   await worker.deactivate()
 })
+
+test('Windows SSH screenshot shape distinguishes a missing folder row from missing host metadata', async () => {
+  const focus = 'folder:remote-folder'
+  const windowsRows = Array.from({ length: 24 }, (_, index) => ({
+    ...folder, id: `folder:local-${index}`, path: `C:\\Projects\\local-${index}`, hostId: null
+  }))
+  for (const hasFocusRow of [false, true]) {
+    const rows = hasFocusRow ? [...windowsRows.slice(1), { ...folder, id: focus, hostId: null }] : windowsRows
+    const host = fixture(rows, focus, { 'project.list': { projects: [], truncated: false } })
+    const worker = await mountWorker(main, { host })
+    const found = await worker.request('targets.discover')
+    assert.deepEqual(found.targets, [])
+    assert.equal(found.focusedId, null)
+    assert.equal(found.diagnostic?.code, hasFocusRow ? 'focus_folder_host_missing' : 'focus_folder_not_listed')
+    assert.equal(found.projection?.workspaceCount, 24)
+    assert.equal(found.projection?.focusType, 'folder')
+    assert.equal(found.projection?.focusMatches, hasFocusRow ? 1 : 0)
+    assert.equal(found.projection?.focusWorkspaceHost, hasFocusRow ? 'missing' : 'unlisted')
+    assert.equal(found.projection?.remoteProjectCount, 0)
+    assert.equal(host.callsOf('terminal.create').length, 0)
+    assert.ok(worker.logs.some(log => log.includes('"focusType":"folder"')))
+    assert.ok(worker.logs.every(log => !log.includes('Projects') && !log.includes('remote-folder')))
+    await worker.deactivate()
+  }
+})
+
+test('explicitly registered SSH folder works even when project.list has zero remote repositories', async () => {
+  const host = fixture([folder], folder.id, { 'project.list': { projects: [], truncated: false } })
+  const worker = await mountWorker(main, { host })
+  const found = await worker.request('targets.discover')
+  assert.equal(found.focusedId, found.targets[0].id)
+  assert.equal(found.projection?.focusWorkspaceHost, 'ssh')
+  assert.equal(found.projection?.remoteProjectCount, 0)
+  const result = await worker.request('metrics.refresh', { targetId: found.focusedId!, focusKey: found.focusKey, manual: false, requestId: 1 })
+  assert.equal(result.metrics?.cpu, 12.5)
+  assert.deepEqual(host.callsOf('terminal.create')[0], { workspaceId: folder.id, title: 'SSH resource metrics', command: COMMAND })
+  await worker.deactivate()
+})
+
+test('does not use an unqualified folder from a truncated list', async () => {
+  const host = fixture([folder], folder.id, { 'workspace.list': { workspaces: [folder], truncated: true } })
+  const worker = await mountWorker(main, { host })
+  const found = await worker.request('targets.discover')
+  assert.equal(found.focusedId, null)
+  assert.deepEqual(found.targets, [])
+  assert.equal(found.diagnostic?.code, 'host_projection_incomplete')
+  await worker.deactivate()
+})
+
+test('does not infer a folder host from a same-path remote project', async () => {
+  const row = { ...folder, hostId: null }
+  const worker = await mountWorker(main, { host: fixture([row], row.id) })
+  const found = await worker.request('targets.discover')
+  assert.equal(found.projection?.remoteProjectCount, 2)
+  assert.equal(found.focusedId, null)
+  assert.equal(found.diagnostic?.code, 'focus_folder_host_missing')
+  await worker.deactivate()
+})

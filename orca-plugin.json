@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "ssh-resource-panel",
   "name": "SSH resource panel",
-  "version": "0.2.2",
+  "version": "0.2.3",
   "description": "Read-only resource metrics for the focused SSH workspace.",
   "engines": { "orca": ">=1.4.259" },
   "execution": "trusted-worker",

@@ -6,6 +6,11 @@ export default defineCheck({
     'workspace.list': { workspaces: [], truncated: false },
     'project.list': { projects: [], truncated: false }
   } },
+  windowsMissingFolder: { results: {
+    'workspace.readContext': { workspaceId: 'folder:absent', displayName: 'SSH folder', branch: '', terminals: [] },
+    'workspace.list': { workspaces: [{ id: 'folder:local', kind: 'folder', name: 'Local', path: 'C:/Projects', branch: null, hostId: null }], truncated: false },
+    'project.list': { projects: [], truncated: false }
+  } },
   remote: { results: {
     'workspace.readContext': { workspaceId: 'identity:wt2:ssh%3Aserver:instance', displayName: 'Server', branch: 'main', terminals: [] },
     'workspace.list': { workspaces: [{ id: 'identity:wt2:ssh%3Aserver:instance', name: 'Server', kind: 'worktree', hostId: null, projectId: 'repo', path: '/project', branch: 'main' }], truncated: false },
